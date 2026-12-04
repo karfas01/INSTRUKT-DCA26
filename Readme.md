@@ -2,6 +2,8 @@
 
 Данная инструкция разработана на основании памятки [DemoEx.md](DemoEx.md), схемы сети [map.png](map.png), задания [Задание 1 Модуль 2026.pdf](Задание%201%20Модуль%202026.pdf) и официальной документации **EcoRouterOS** (`docs.ecorouter.ru`), **Альт Линукс / Базальт СПО** (`docs.altlinux.org`, `www.basealt.ru/documentation`), **Ideco NGFW** (`docs.ideco.ru`) и **Open vSwitch**.
 
+Порядок настройки выстроен **строго сверху вниз по топологии**: от пограничного узла провайдера **`ISP`** к устройствам центрального офиса (**крыло HQ**: `HQ-RTR` -> `HQ-SW` -> `HQ-SRV` -> `HQ-CLI`), затем к устройствам филиала (**крыло BR**: `BR-RTR` -> `BR-FW` -> межофисный туннель GRE/OSPF -> `BR-SRV` -> `BR-CLI`). Такая последовательность гарантирует наличие шлюзов, NAT и доступа к репозиториям до настройки нижестоящих узлов.
+
 ---
 
 ## 1. Краткий анализ задания и топологии
@@ -36,7 +38,7 @@
    - *Принятый вариант:* выделить минимальную приватную сеть «точка-точка» **`10.20.10.0/30`** (`BR-RTR ge1`: `10.20.10.1/30`, `BR-FW oif0`: `10.20.10.2/30`), шлюз по умолчанию для `BR-FW` — `10.20.10.1`.
 
 3. **Платформа `BR-FW` (Таблица 1: «Xfirewall или ideco»)**:
-   - *Принятый вариант:* в качестве межсетевого экрана используется **Ideco NGFW** (веб-консоль управления на порту `8443`, интерфейсы `oif0`, `iif0`, `iif1`, настройка OSPF с MD5 и отключение NAT/маскарадинга выполняются через веб-интерфейс Ideco NGFW).
+   - *Принятый вариант:* в качестве межсетевого экрана используется **Ideco NGFW** (веб-консоль управления на порту `8443`, интерфейсы `oif0`, `iif0`, `iif1`, настройка OSPF с MD5 и отключение SNAT/маскарадинга выполняются через веб-интерфейс Ideco NGFW).
 
 4. **Не конкретизирована платформа `HQ-SW` (`ens3`, `ens4`, `ens5`) и отсутствие OVS по умолчанию**:
    - *В чём проблема:* `HQ-SW` отсутствует в Таблице 1 ВМ, а пакет `openvswitch` по умолчанию не установлен на Альт Сервер. Чтобы установить его из репозитория через `HQ-RTR`, до поднятия OVS требуется временный VLAN-интерфейс через `ip link`.
@@ -80,155 +82,31 @@
 
 ## 2. Этапы решения
 
-### Этап 1. Базовая идентификация устройств (FQDN) и настройка часового пояса
+### Этап 1. Узел `ISP` (идентификация, время, интерфейсы, маршрутизация и NAT)
 
-Задаём полные доменные имена (`<hostname>.au-team.irpo`) и часовой пояс **Europe/Moscow (UTC+3)** на всех узлах (кроме виртуального коммутатора, согласно п. 11 PDF).
+Начинаем с верхнего узла топологии — маршрутизатора `ISP` (Альт Сервер 10.4), обеспечивающего выход в Интернет для обоих офисов. Настраиваем FQDN, часовой пояс, сетевые интерфейсы через `etcnet` (`/etc/net/ifaces/`), пересылку пакетов (`ip_forward`) и динамический NAT (`MASQUERADE`).
 
-*Документация:* `docs.altlinux.org` (`hostnamectl`, `timedatectl`), `docs.ecorouter.ru` (`hostname`, `ip domain-name`, `ntp timezone`), `docs.ideco.ru`.
+*Документация:* `docs.altlinux.org/ru-RU/index.html` и `www.basealt.ru/documentation` (разделы `hostnamectl`, `timedatectl`, «Настройка сети через `etcnet`», «Настройка `iptables`»).
 
-#### Шаг 1.1. Имя узла и часовой пояс на Linux-машинах
+#### Шаг 1.1. Имя узла и часовой пояс на `ISP`
 
-Задаём FQDN на маршрутизаторе `ISP`, чтобы однозначно идентифицировать узел в домене `au-team.irpo`.
+Задаём полное доменное имя `isp.au-team.irpo` для идентификации устройства в сети.
 
 ```bash
 [ISP]
 hostnamectl set-hostname isp.au-team.irpo
 ```
 
-Устанавливаем часовой пояс Москва (`Europe/Moscow`) на `ISP`.
+Устанавливаем часовой пояс Москва (`Europe/Moscow`) для корректного времени системы и журналов.
 
 ```bash
 [ISP]
 timedatectl set-timezone Europe/Moscow
 ```
 
-Задаём FQDN на сервере `HQ-SRV`.
+#### Шаг 1.2. Настройка сетевых интерфейсов в `etcnet` на `ISP`
 
-```bash
-[HQ-SRV]
-hostnamectl set-hostname hq-srv.au-team.irpo
-```
-
-Устанавливаем часовой пояс Москва на `HQ-SRV`.
-
-```bash
-[HQ-SRV]
-timedatectl set-timezone Europe/Moscow
-```
-
-Задаём FQDN на сервере `BR-SRV`.
-
-```bash
-[BR-SRV]
-hostnamectl set-hostname br-srv.au-team.irpo
-```
-
-Устанавливаем часовой пояс Москва на `BR-SRV`.
-
-```bash
-[BR-SRV]
-timedatectl set-timezone Europe/Moscow
-```
-
-Задаём FQDN на клиентской станции `HQ-CLI`.
-
-```bash
-[HQ-CLI]
-hostnamectl set-hostname hq-cli.au-team.irpo
-```
-
-Устанавливаем часовой пояс Москва на `HQ-CLI`.
-
-```bash
-[HQ-CLI]
-timedatectl set-timezone Europe/Moscow
-```
-
-Задаём FQDN на клиентской станции `BR-CLI`.
-
-```bash
-[BR-CLI]
-hostnamectl set-hostname br-cli.au-team.irpo
-```
-
-Устанавливаем часовой пояс Москва на `BR-CLI`.
-
-```bash
-[BR-CLI]
-timedatectl set-timezone Europe/Moscow
-```
-
-#### Шаг 1.2. Имя узла, домен и часовой пояс на EcoRouter (`HQ-RTR`, `BR-RTR`)
-
-Переходим в режим глобальной конфигурации на `HQ-RTR`.
-
-```text
-[HQ-RTR]
-enable
-configure terminal
-```
-
-Задаём имя хоста `hq-rtr` и доменное имя `au-team.irpo`.
-
-```text
-[HQ-RTR]
-hostname hq-rtr
-ip domain-name au-team.irpo
-```
-
-Устанавливаем часовой пояс UTC+3 (Москва) на `HQ-RTR` и сохраняем конфигурацию.
-
-```text
-[HQ-RTR]
-ntp timezone utc+3
-write memory
-```
-
-Переходим в режим глобальной конфигурации на `BR-RTR`.
-
-```text
-[BR-RTR]
-enable
-configure terminal
-```
-
-Задаём имя хоста `br-rtr` и доменное имя `au-team.irpo`.
-
-```text
-[BR-RTR]
-hostname br-rtr
-ip domain-name au-team.irpo
-```
-
-Устанавливаем часовой пояс UTC+3 (Москва) на `BR-RTR` и сохраняем конфигурацию.
-
-```text
-[BR-RTR]
-ntp timezone utc+3
-write memory
-```
-
-#### Шаг 1.3. Имя узла и часовой пояс на `BR-FW` (Ideco NGFW)
-
-Настраиваем имя узла и часовой пояс на `BR-FW` через веб-консоль **Ideco NGFW** (после настройки интерфейса управления в Шаге 5.2 либо на мастере первоначальной настройки):
-1. Перейдите в раздел **Настройки -> Имя сервера / Домен** (или **Система -> Параметры сервера**) и задайте полное имя **`br-fw.au-team.irpo`**.
-2. В разделе **Настройки -> Дата и время** выберите часовой пояс **`Europe/Moscow` (UTC+3)**.
-
-> **Проверка Этапа 1:**
-> - На Linux-узлах (`ISP`, `HQ-SRV`, `BR-SRV`, `HQ-CLI`, `BR-CLI`): `hostnamectl` (ожидаем `<имя>.au-team.irpo`) и `timedatectl status` (ожидаем `Europe/Moscow (MSK, +0300)`).
-> - На `HQ-RTR` и `BR-RTR`: `show running-config` (`hostname`, `ip domain-name au-team.irpo`) и `show ntp timezone` (`utc+3`).
-
----
-
-### Этап 2. Настройка маршрутизатора `ISP` (адресация и выход в Интернет / NAT)
-
-На `ISP` (Альт Сервер 10.4) интерфейсы настраиваются через `etcnet` (`/etc/net/ifaces/`). На `ens3` включается DHCP, на `ens4` и `ens5` задаются статические адреса (`172.16.1.1/28` и `172.16.2.1/28`), включается `ip_forward` и маскарадинг.
-
-*Документация:* `docs.altlinux.org/ru-RU/index.html` и `www.basealt.ru/documentation` (разделы «Настройка сети через etcnet», «Файрвол в etcnet / iptables»).
-
-#### Шаг 2.1. Настройка сетевых интерфейсов в `etcnet` на `ISP`
-
-Настраиваем интерфейс `ens3` (в сторону `Net`) на получение параметров по DHCP.
+Настраиваем интерфейс `ens3` (в сторону магистрального провайдера `Net`) на получение адреса, шлюза и DNS по DHCP.
 
 ```bash
 [ISP]
@@ -239,7 +117,7 @@ DISABLED=no
 EOF
 ```
 
-Настраиваем интерфейс `ens4` (в сторону `HQ-RTR`) на статическую адресацию и назначаем IP `172.16.1.1/28` *(если каталог `/etc/net/ifaces/ens4` отсутствует, предварительно скопируйте или создайте его: `mkdir -p /etc/net/ifaces/ens4`)*.
+Настраиваем интерфейс `ens4` (в сторону `HQ-RTR`) на статическую адресацию и назначаем IP `172.16.1.1/28` *(при отсутствии каталога предварительно создайте `/etc/net/ifaces/ens4`)*.
 
 ```bash
 [ISP]
@@ -263,23 +141,23 @@ EOF
 echo "172.16.2.1/28" > /etc/net/ifaces/ens5/ipv4address
 ```
 
-Перезапускаем сетевую службу на `ISP` для применения настроек.
+Перезапускаем сетевую службу на `ISP` для применения параметров интерфейсов.
 
 ```bash
 [ISP]
 systemctl restart network
 ```
 
-#### Шаг 2.2. Включение пересылки пакетов и настройка NAT (`MASQUERADE`) на `ISP`
+#### Шаг 1.3. Включение пересылки пакетов и настройка NAT (`MASQUERADE`) на `ISP`
 
-Включаем пересылку IPv4-пакетов (IP forwarding) на постоянной основе в `/etc/net/sysctl.conf`.
+Включаем пересылку IPv4-пакетов в ядре на постоянной основе через `/etc/net/sysctl.conf`.
 
 ```bash
 [ISP]
 sed -i 's/net.ipv4.ip_forward = 0/net.ipv4.ip_forward = 1/' /etc/net/sysctl.conf
 ```
 
-Дублируем параметр в `/etc/sysctl.d/99-ipforward.conf` (на случай отсутствия строки) и применяем настройки ядра.
+Дублируем параметр в `/etc/sysctl.d/99-ipforward.conf` (на случай отсутствия строки в исходном файле) и применяем настройки ядра.
 
 ```bash
 [ISP]
@@ -295,7 +173,7 @@ iptables -t nat -A POSTROUTING -s 172.16.1.0/28 -o ens3 -j MASQUERADE
 iptables -t nat -A POSTROUTING -s 172.16.2.0/28 -o ens3 -j MASQUERADE
 ```
 
-Сохраняем правила `iptables` в `/etc/sysconfig/iptables` и включаем службу `iptables`.
+Сохраняем правила `iptables` в `/etc/sysconfig/iptables` и включаем службу `iptables` для автоматического применения при загрузке.
 
 ```bash
 [ISP]
@@ -303,7 +181,9 @@ iptables-save > /etc/sysconfig/iptables
 systemctl enable --now iptables
 ```
 
-> **Проверка Этапа 2 на `[ISP]`:**
+> **Проверка Этапа 1 на `[ISP]`:**
+> - `hostnamectl` — `Static hostname: isp.au-team.irpo`.
+> - `timedatectl status` — `Time zone: Europe/Moscow (MSK, +0300)`.
 > - `ip -c -br a` — `ens3` в `UP` (адрес по DHCP), `ens4` в `UP` (`172.16.1.1/28`), `ens5` в `UP` (`172.16.2.1/28`).
 > - `ip r` и `cat /etc/resolv.conf` — присутствует маршрут по умолчанию через `ens3` и определён `nameserver`.
 > - `cat /proc/sys/net/ipv4/ip_forward` — выводит `1`.
@@ -312,153 +192,54 @@ systemctl enable --now iptables
 
 ---
 
-### Этап 3. Коммутация в сегменте HQ (`HQ-SW`)
+### Этап 2. Крыло HQ — пограничный маршрутизатор `HQ-RTR`
 
-По умолчанию пакет `openvswitch` на Альт Сервер не установлен. Чтобы установить его из репозитория через маршрутизатор `HQ-RTR`, сначала создаём временный тегированный интерфейс через `ip link` (предварительно на `HQ-RTR` должны быть настроены интерфейсы `isp`, `vl999` и NAT — см. Этап 4), устанавливаем `openvswitch`, удаляем временный интерфейс и настраиваем постоянный мост и порт управления через `etcnet`.
+Переходим к центральному офису (**крыло HQ**). Начинаем с пограничного маршрутизатора `HQ-RTR` (ОС EcoRouter): задаём имя, время, администратора `net_admin`, внешний линк к `ISP`, VLAN-интерфейсы (100, 200, 999) с `service-instance`, DHCP-сервер для `HQ-CLI` и динамический NAT с пулами `ip nat pool`. Настройка `HQ-RTR` на этом шаге обеспечит дальнейший выход в Интернет для `HQ-SW`, `HQ-SRV` и `HQ-CLI`.
 
-*Документация:* `docs.altlinux.org` (раздел «Open vSwitch и etcnet: `TYPE=ovsbr`, `TYPE=ovsport`»).
+*Документация:* `docs.ecorouter.ru` (разделы «Базовая конфигурация CLI», «L3-интерфейсы и `service-instance`», «DHCP-сервер», «Динамический NAT и `ip nat pool`»).
 
-#### Шаг 3.1. Временный VLAN-интерфейс через `ip link` и установка Open vSwitch
+#### Шаг 2.1. Идентификация, часовой пояс и учётная запись `net_admin` на `HQ-RTR`
 
-Поднимаем физический интерфейс `ens3` на `HQ-SW` и создаём поверх него временный VLAN-интерфейс `ens3.999` с тегом `999`.
-
-```bash
-[HQ-SW]
-ip link set ens3 up
-ip link add link ens3 name ens3.999 type vlan id 999
-ip link set ens3.999 up
-```
-
-Назначаем временный IP-адрес `10.10.30.2/29`, шлюз `10.10.30.1` (`HQ-RTR`) и временный DNS `77.88.8.7` для доступа к репозиторию.
-
-```bash
-[HQ-SW]
-ip addr add 10.10.30.2/29 dev ens3.999
-ip route add default via 10.10.30.1
-echo "nameserver 77.88.8.7" > /etc/resolv.conf
-```
-
-Обновляем индекс пакетов и устанавливаем пакет `openvswitch`.
-
-```bash
-[HQ-SW]
-apt-get update
-apt-get install -y openvswitch
-```
-
-Удаляем временный интерфейс `ens3.999` перед передачей `ens3` под управление Open vSwitch и включаем службу `openvswitch`.
-
-```bash
-[HQ-SW]
-ip link del ens3.999
-systemctl enable --now openvswitch
-```
-
-#### Шаг 3.2. Настройка OVS-моста, портов и порта управления (`etcnet`)
-
-Настраиваем физические порты `ens3`, `ens4`, `ens5` в `/etc/net/ifaces/` без IP-адресов (включаются при старте).
-
-```bash
-[HQ-SW]
-cat << 'EOF' > /etc/net/ifaces/ens3/options
-TYPE=eth
-BOOTPROTO=static
-DISABLED=no
-ONBOOT=yes
-EOF
-```
-
-Аналогично описываем физические порты `ens4` и `ens5` в `etcnet` *(при отсутствии каталогов предварительно создайте `/etc/net/ifaces/ens4` и `/etc/net/ifaces/ens5`)*.
-
-```bash
-[HQ-SW]
-cat << 'EOF' > /etc/net/ifaces/ens4/options
-TYPE=eth
-BOOTPROTO=static
-DISABLED=no
-ONBOOT=yes
-EOF
-cat << 'EOF' > /etc/net/ifaces/ens5/options
-TYPE=eth
-BOOTPROTO=static
-DISABLED=no
-ONBOOT=yes
-EOF
-```
-
-Создаём OVS-мост `br0` средствами `etcnet` (`/etc/net/ifaces/br0/options`).
-
-```bash
-[HQ-SW]
-mkdir -p /etc/net/ifaces/br0
-cat << 'EOF' > /etc/net/ifaces/br0/options
-TYPE=ovsbr
-BOOTPROTO=static
-DISABLED=no
-ONBOOT=yes
-EOF
-```
-
-Создаём порт управления `vlan999` в VLAN 999 через `etcnet` (`TYPE=ovsport`), привязываем его к мосту `br0` и назначаем IP `10.10.30.2/29` со шлюзом `10.10.30.1`.
-
-```bash
-[HQ-SW]
-mkdir -p /etc/net/ifaces/vlan999
-cat << 'EOF' > /etc/net/ifaces/vlan999/options
-TYPE=ovsport
-BRIDGE=br0
-VID=999
-BOOTPROTO=static
-CONFIG_IPV4=yes
-DISABLED=no
-ONBOOT=yes
-EOF
-echo "10.10.30.2/29" > /etc/net/ifaces/vlan999/ipv4address
-echo "default via 10.10.30.1" > /etc/net/ifaces/vlan999/ipv4route
-```
-
-Перезапускаем сетевую подсистему `etcnet`, чтобы поднялись мост `br0` и порт управления `vlan999`.
-
-```bash
-[HQ-SW]
-systemctl restart network
-```
-
-Подключаем к мосту `br0` аплинк `ens3` в режиме trunk (VLAN 100, 200, 999) и клиентские порты `ens4` (access VLAN 100 к `HQ-SRV`) и `ens5` (access VLAN 200 к `HQ-CLI`).
-
-```bash
-[HQ-SW]
-ovs-vsctl add-port br0 ens3 trunks=100,200,999
-ovs-vsctl add-port br0 ens4 tag=100
-ovs-vsctl add-port br0 ens5 tag=200
-```
-
-> **Проверка Этапа 3 на `[HQ-SW]`:**
-> - `ovs-vsctl show` — отображается мост `br0` с портами `ens3` (`trunks: [100, 200, 999]`), `ens4` (`tag: 100`), `ens5` (`tag: 200`) и `vlan999` (`tag: 999`, `type: internal`).
-> - `ip -c -br a` — интерфейс `vlan999` в состоянии `UP` с адресом `10.10.30.2/29`.
-
----
-
-### Этап 4. Настройка пограничного маршрутизатора `HQ-RTR` (интерфейсы, VLAN, DHCP, NAT)
-
-На `HQ-RTR` (ОС EcoRouter) настраиваем внешний интерфейс `isp` (`ge0`), Router-on-a-Stick на `ge1` с помощью `service-instance` и `rewrite pop 1` для VLAN 100, 200, 999, поднимаем DHCP-сервер для `HQ-CLI` и настраиваем PAT с обязательными пулами `ip nat pool`.
-
-*Документация:* `docs.ecorouter.ru` (разделы «Настройка L3-интерфейсов и `service-instance`», «DHCP-сервер», «Динамический NAT и `ip nat pool`»).
-
-#### Шаг 4.1. Настройка внешнего интерфейса `isp` и привязка к порту `ge0`
-
-Создаём логический L3-интерфейс `isp` и назначаем адрес `172.16.1.2/28` (в сторону `ISP ens4`).
+Переходим в режим глобальной конфигурации и задаём имя хоста `hq-rtr` и доменное имя `au-team.irpo`.
 
 ```text
 [HQ-RTR]
+enable
 configure terminal
+hostname hq-rtr
+ip domain-name au-team.irpo
+```
+
+Устанавливаем часовой пояс UTC+3 (Москва) в EcoRouterOS.
+
+```text
+[HQ-RTR]
+ntp timezone utc+3
+```
+
+Создаём локального администратора `net_admin` с паролем `P@ssw0rd` и ролью `admin`.
+
+```text
+[HQ-RTR]
+username net_admin
+ password P@ssw0rd
+ role admin
+ exit
+```
+
+#### Шаг 2.2. Настройка внешнего интерфейса `isp` (`ge0`) и маршрута по умолчанию
+
+Создаём логический L3-интерфейс `isp` с адресом `172.16.1.2/28` (в сторону `ISP ens4`) и флагом `ip nat outside`.
+
+```text
+[HQ-RTR]
 interface isp
  ip address 172.16.1.2/28
  ip nat outside
  exit
 ```
 
-Привязываем нетегированный физический порт `ge0` к интерфейсу `isp`.
+Привязываем нетегированный физический порт `ge0` к интерфейсу `isp` через `service-instance`.
 
 ```text
 [HQ-RTR]
@@ -477,7 +258,7 @@ port ge0
 ip route 0.0.0.0/0 172.16.1.1
 ```
 
-#### Шаг 4.2. Создание VLAN-интерфейсов (100, 200, 999) и привязка к порту `ge1` (Router-on-a-Stick)
+#### Шаг 2.3. Создание VLAN-интерфейсов (100, 200, 999) и привязка к порту `ge1`
 
 Создаём L3-интерфейс `vl100` (сегмент `HQ-SRV`), назначаем IP `10.10.100.1/27` и помечаем `ip nat inside`.
 
@@ -509,7 +290,7 @@ interface vl999
  exit
 ```
 
-Настраиваем на физическом порту `ge1` три экземпляра `service-instance` с `encapsulation dot1q <VID>` (без `exact`), снятием тега `rewrite pop 1` и привязкой к L3-интерфейсам.
+Настраиваем на физическом порту `ge1` (к `HQ-SW ens3`) три экземпляра `service-instance` с `encapsulation dot1q <VID>` (без `exact`), удалением тега `rewrite pop 1` и привязкой к соответствующим L3-интерфейсам.
 
 ```text
 [HQ-RTR]
@@ -532,16 +313,16 @@ port ge1
  exit
 ```
 
-#### Шаг 4.3. Настройка DHCP-сервера для VLAN 200 (`HQ-CLI`)
+#### Шаг 2.4. Настройка DHCP-сервера для VLAN 200 (`HQ-CLI`)
 
-Создаём пул IP-адресов `HQ-CLI-POOL` из диапазона `10.10.200.2-10.10.200.14` (адрес маршрутизатора `10.10.200.1` исключён).
+Создаём пул IP-адресов `HQ-CLI-POOL` из диапазона `10.10.200.2-10.10.200.14` (адрес маршрутизатора `10.10.200.1` исключён из выдачи).
 
 ```text
 [HQ-RTR]
 ip pool HQ-CLI-POOL 10.10.200.2-10.10.200.14
 ```
 
-Создаём экземпляр `dhcp-server 1`, привязываем пул `HQ-CLI-POOL`, задаём маску `/28`, шлюз (`10.10.200.1`), DNS (`10.10.100.2`) и доменный суффикс `au-team.irpo`.
+Создаём экземпляр `dhcp-server 1`, привязываем пул `HQ-CLI-POOL`, указываем маску `/28`, шлюз (`10.10.200.1`), DNS (`10.10.100.2`) и доменный суффикс `au-team.irpo`.
 
 ```text
 [HQ-RTR]
@@ -564,9 +345,9 @@ interface vl200
  exit
 ```
 
-#### Шаг 4.4. Настройка пулов NAT и динамической трансляции (PAT) на `HQ-RTR`
+#### Шаг 2.5. Настройка пулов NAT и динамической трансляции (PAT) на `HQ-RTR`
 
-В EcoRouterOS для трансляции внутренних сетей создаются пулы `ip nat pool` с диапазонами адресов подсетей VLAN 100, VLAN 200 и VLAN 999.
+Создаём пулы `ip nat pool` для всех внутренних подсетей офиса HQ (VLAN 100, VLAN 200, VLAN 999).
 
 ```text
 [HQ-RTR]
@@ -585,27 +366,349 @@ ip nat source dynamic inside-to-outside pool NAT-VL999 overload interface isp
 write memory
 ```
 
-> **Проверка Этапа 4 на `[HQ-RTR]`:**
-> - `show ip interface brief` — интерфейсы `isp` (`172.16.1.2/28`), `vl100` (`10.10.100.1/27`), `vl200` (`10.10.200.1/28`), `vl999` (`10.10.30.1/29`) в состоянии `up`.
-> - `show ip route` — присутствует маршрут `0.0.0.0/0 via 172.16.1.1`.
+> **Проверка Этапа 2 на `[HQ-RTR]`:**
+> - `show running-config` — заданы `hostname hq-rtr`, `ip domain-name au-team.irpo`, `net_admin`, пулы `NAT-VL100/200/999`.
+> - `show ntp timezone` — выводит `utc+3`.
+> - `show ip interface brief` — `isp`, `vl100`, `vl200`, `vl999` в состоянии `up` с корректными IP.
 > - `show dhcp-server` — сервер `1` активен на `vl200`.
-> - `ping 77.88.8.7` — успешная связь с Интернетом.
+> - `ping 172.16.1.1` и `ping 77.88.8.7` — успешная связность с `ISP` и Интернетом.
 
 ---
 
-### Этап 5. Настройка сети филиала BR (`BR-RTR` и `BR-FW` / Ideco NGFW)
+### Этап 3. Крыло HQ — коммутатор доступа `HQ-SW`
 
-На `BR-RTR` настраиваем интерфейсы `isp` (`ge0`), `fw` (`ge1`) и PAT с пулами `ip nat pool` для всех подсетей филиала BR. На `BR-FW` (**Ideco NGFW**) настраиваем интерфейсы `oif0`, `iif0`, `iif1`, отключаем собственный маскарадинг/NAT и разрешаем транзитный трафик через веб-консоль.
+Спускаемся по топологии крыла HQ к коммутатору `HQ-SW`. Поскольку по умолчанию пакет `openvswitch` на Альт Сервер не установлен, сначала поднимаем временный VLAN-интерфейс через `ip link` для доступа к репозиторию через `HQ-RTR -> ISP`, устанавливаем `openvswitch`, удаляем временный интерфейс и настраиваем мост и порт управления `vlan999` постоянно через `etcnet`.
 
-*Документация:* `docs.ecorouter.ru`, `docs.ideco.ru` (разделы «Первоначальная настройка», «Сетевые интерфейсы», «Межсетевой экран / SNAT»).
+*Документация:* `docs.altlinux.org` (раздел «Open vSwitch и `etcnet`: `TYPE=ovsbr`, `TYPE=ovsport`»).
 
-#### Шаг 5.1. Базовая настройка интерфейсов и NAT с пулами на `BR-RTR`
+#### Шаг 3.1. Временный VLAN-интерфейс через `ip link` и установка Open vSwitch
 
-Создаём L3-интерфейс `isp` (`172.16.2.2/28`) с флагом `ip nat outside` и привязываем к порту `ge0`.
+Поднимаем физический интерфейс `ens3` (подключённый к `HQ-RTR ge1`) и создаём поверх него временный VLAN-интерфейс `ens3.999` с тегом `999`.
+
+```bash
+[HQ-SW]
+ip link set ens3 up
+ip link add link ens3 name ens3.999 type vlan id 999
+ip link set ens3.999 up
+```
+
+Назначаем временный IP-адрес `10.10.30.2/29`, шлюз `10.10.30.1` (`HQ-RTR vl999`) и временный DNS `77.88.8.7` для выхода в Интернет.
+
+```bash
+[HQ-SW]
+ip addr add 10.10.30.2/29 dev ens3.999
+ip route add default via 10.10.30.1
+echo "nameserver 77.88.8.7" > /etc/resolv.conf
+```
+
+Обновляем индекс пакетов и устанавливаем `openvswitch`.
+
+```bash
+[HQ-SW]
+apt-get update
+apt-get install -y openvswitch
+```
+
+Удаляем временный интерфейс `ens3.999` перед передачей `ens3` в мост Open vSwitch и включаем службу `openvswitch`.
+
+```bash
+[HQ-SW]
+ip link del ens3.999
+systemctl enable --now openvswitch
+```
+
+#### Шаг 3.2. Настройка OVS-моста, портов и порта управления (`etcnet`)
+
+Настраиваем физические интерфейсы `ens3`, `ens4` и `ens5` в `/etc/net/ifaces/` без IP-адресов *(при отсутствии каталогов `ens4`/`ens5` предварительно создайте их)*.
+
+```bash
+[HQ-SW]
+cat << 'EOF' > /etc/net/ifaces/ens3/options
+TYPE=eth
+BOOTPROTO=static
+DISABLED=no
+ONBOOT=yes
+EOF
+cat << 'EOF' > /etc/net/ifaces/ens4/options
+TYPE=eth
+BOOTPROTO=static
+DISABLED=no
+ONBOOT=yes
+EOF
+cat << 'EOF' > /etc/net/ifaces/ens5/options
+TYPE=eth
+BOOTPROTO=static
+DISABLED=no
+ONBOOT=yes
+EOF
+```
+
+Создаём OVS-мост `br0` средствами `etcnet` (`/etc/net/ifaces/br0/options`).
+
+```bash
+[HQ-SW]
+mkdir -p /etc/net/ifaces/br0
+cat << 'EOF' > /etc/net/ifaces/br0/options
+TYPE=ovsbr
+BOOTPROTO=static
+DISABLED=no
+ONBOOT=yes
+EOF
+```
+
+Создаём порт управления `vlan999` в VLAN 999 через `etcnet` (`TYPE=ovsport`), привязываем к мосту `br0` и назначаем IP `10.10.30.2/29` со шлюзом `10.10.30.1`.
+
+```bash
+[HQ-SW]
+mkdir -p /etc/net/ifaces/vlan999
+cat << 'EOF' > /etc/net/ifaces/vlan999/options
+TYPE=ovsport
+BRIDGE=br0
+VID=999
+BOOTPROTO=static
+CONFIG_IPV4=yes
+DISABLED=no
+ONBOOT=yes
+EOF
+echo "10.10.30.2/29" > /etc/net/ifaces/vlan999/ipv4address
+echo "default via 10.10.30.1" > /etc/net/ifaces/vlan999/ipv4route
+```
+
+Перезапускаем сетевую службу `network` для создания моста `br0` и поднятия порта управления `vlan999`.
+
+```bash
+[HQ-SW]
+systemctl restart network
+```
+
+Подключаем к мосту `br0` аплинк `ens3` в режиме trunk (VLAN 100, 200, 999) и клиентские порты `ens4` (access VLAN 100 к `HQ-SRV`) и `ens5` (access VLAN 200 к `HQ-CLI`).
+
+```bash
+[HQ-SW]
+ovs-vsctl add-port br0 ens3 trunks=100,200,999
+ovs-vsctl add-port br0 ens4 tag=100
+ovs-vsctl add-port br0 ens5 tag=200
+```
+
+> **Проверка Этапа 3 на `[HQ-SW]`:**
+> - `ovs-vsctl show` — мост `br0` содержит порты `ens3` (`trunks: [100, 200, 999]`), `ens4` (`tag: 100`), `ens5` (`tag: 200`) и `vlan999` (`tag: 999`, `type: internal`).
+> - `ip -c -br a` — интерфейс `vlan999` в состоянии `UP` с адресом `10.10.30.2/29`.
+
+---
+
+### Этап 4. Крыло HQ — конечные устройства (`HQ-SRV` и `HQ-CLI`)
+
+Завершаем настройку крыла HQ на сервере `HQ-SRV` (сеть, `sshuser` + `sudo`, hardening SSH, основной DNS-сервер `dnsmasq`) и клиентской рабочей станции `HQ-CLI` (имя, время, получение адреса и DNS по DHCP).
+
+*Документация:* `docs.altlinux.org` (`etcnet`, `control sudo`, `visudo`, `/etc/openssh/sshd_config`, `dnsmasq`, NetworkManager GUI).
+
+#### Шаг 4.1. Идентификация, часовой пояс и сеть на `HQ-SRV`
+
+Задаём FQDN `hq-srv.au-team.irpo` и часовой пояс `Europe/Moscow` на `HQ-SRV`.
+
+```bash
+[HQ-SRV]
+hostnamectl set-hostname hq-srv.au-team.irpo
+timedatectl set-timezone Europe/Moscow
+```
+
+Настраиваем статический интерфейс `ens3` на `HQ-SRV` (`10.10.100.2/27`, шлюз `10.10.100.1`), временно указываем внешний DNS `77.88.8.7` для установки `dnsmasq` и перезапускаем сеть.
+
+```bash
+[HQ-SRV]
+cat << 'EOF' > /etc/net/ifaces/ens3/options
+TYPE=eth
+BOOTPROTO=static
+DISABLED=no
+EOF
+echo "10.10.100.2/27" > /etc/net/ifaces/ens3/ipv4address
+echo "default via 10.10.100.1" > /etc/net/ifaces/ens3/ipv4route
+echo "nameserver 77.88.8.7" > /etc/net/ifaces/ens3/resolv.conf
+systemctl restart network
+```
+
+#### Шаг 4.2. Учётная запись `sshuser` (UID `2026`) и настройка `/etc/sudoers` на `HQ-SRV`
+
+Создаём пользователя `sshuser` с UID `2026` и задаём пароль `P@ssw0rd`.
+
+```bash
+[HQ-SRV]
+useradd -u 2026 -m -s /bin/bash sshuser
+echo "sshuser:P@ssw0rd" | chpasswd
+```
+
+Добавляем `sshuser` в группу `wheel` и разрешаем группе `wheel` выполнение `sudo` через механизм `control`.
+
+```bash
+[HQ-SRV]
+usermod -aG wheel sshuser
+control sudo wheelonly
+```
+
+Добавляем правило беспарольного `sudo` для `sshuser` непосредственно в `/etc/sudoers` через `visudo` и проверяем синтаксис.
+
+```bash
+[HQ-SRV]
+EDITOR="tee -a" visudo <<< "sshuser ALL=(ALL) NOPASSWD: ALL"
+visudo -c
+```
+
+#### Шаг 4.3. Hardening SSH на `HQ-SRV`
+
+Создаём файл баннера `Authorized access only` в `/etc/openssh/banner`.
+
+```bash
+[HQ-SRV]
+echo "Authorized access only" > /etc/openssh/banner
+```
+
+В файле `/etc/openssh/sshd_config` ограничиваем попытки входа (`MaxAuthTries 2`) и указываем путь к баннеру (`Banner /etc/openssh/banner`).
+
+```bash
+[HQ-SRV]
+sed -i 's/^#*MaxAuthTries.*/MaxAuthTries 2/' /etc/openssh/sshd_config
+sed -i 's|^#*Banner.*|Banner /etc/openssh/banner|' /etc/openssh/sshd_config
+grep -q '^MaxAuthTries 2' /etc/openssh/sshd_config || echo "MaxAuthTries 2" >> /etc/openssh/sshd_config
+grep -q '^Banner /etc/openssh/banner' /etc/openssh/sshd_config || echo "Banner /etc/openssh/banner" >> /etc/openssh/sshd_config
+```
+
+Проверяем конфигурацию OpenSSH и перезапускаем службу `openssh-server` *(на некоторых сборках юнит называется `sshd`)*.
+
+```bash
+[HQ-SRV]
+sshd -t
+systemctl enable --now openssh-server
+systemctl restart openssh-server
+```
+
+#### Шаг 4.4. Установка и настройка DNS-сервера `dnsmasq` на `HQ-SRV`
+
+Устанавливаем пакет `dnsmasq` на `HQ-SRV`.
+
+```bash
+[HQ-SRV]
+apt-get update
+apt-get install -y dnsmasq
+```
+
+Сохраняем резервную копию исходного файла и создаём `/etc/dnsmasq.conf`: указываем `listen-address=*` (для прослушивания всех интерфейсов; *если версия `dnsmasq --test` выдаст ошибку на `*`, закомментируйте строку `listen-address=`*), пересылку на `77.88.8.7` / `77.88.8.3`, `host-record=` для пар `A, PTR` и `address=` для записей `A` по Таблице 3.
+
+```bash
+[HQ-SRV]
+cp /etc/dnsmasq.conf /etc/dnsmasq.conf.bak
+cat << 'EOF' > /etc/dnsmasq.conf
+listen-address=*
+no-resolv
+domain-needed
+bogus-priv
+domain=au-team.irpo
+
+server=77.88.8.7
+server=77.88.8.3
+
+# Записи типа A + PTR (Таблица 3)
+host-record=hq-rtr.au-team.irpo,10.10.100.1
+host-record=hq-srv.au-team.irpo,10.10.100.2
+host-record=hq-cli.au-team.irpo,10.10.200.2
+
+# Записи типа A (Таблица 3)
+address=/br-fw.au-team.irpo/10.20.10.2
+address=/br-rtr.au-team.irpo/10.20.10.1
+address=/br-srv.au-team.irpo/10.20.20.2
+address=/br-cli.au-team.irpo/10.20.30.2
+address=/docker.au-team.irpo/172.16.1.1
+address=/web.au-team.irpo/172.16.2.1
+EOF
+```
+
+Проверяем конфигурацию и включаем службу `dnsmasq`.
+
+```bash
+[HQ-SRV]
+dnsmasq --test
+systemctl enable --now dnsmasq
+```
+
+Переводим локальный резолвер `HQ-SRV` на собственный DNS (`127.0.0.1`) и перезапускаем сеть.
+
+```bash
+[HQ-SRV]
+cat << 'EOF' > /etc/net/ifaces/ens3/resolv.conf
+search au-team.irpo
+nameserver 127.0.0.1
+EOF
+systemctl restart network
+```
+
+#### Шаг 4.5. Настройка конечного клиента `HQ-CLI`
+
+Задаём FQDN `hq-cli.au-team.irpo` и часовой пояс `Europe/Moscow` на рабочей станции `HQ-CLI`.
+
+```bash
+[HQ-CLI]
+hostnamectl set-hostname hq-cli.au-team.irpo
+timedatectl set-timezone Europe/Moscow
+```
+
+Настраиваем получение IP-адреса, шлюза и DNS по DHCP на `HQ-CLI` через **графический интерфейс NetworkManager** (Альт Рабочая станция 10.4):
+1. Нажмите правой кнопкой мыши по значку сети в области уведомлений -> **Изменить соединения** (или откройте **Центр управления системой -> Настройки сети**).
+2. Выберите проводное соединение (`ens3` / `Wired connection 1`) и нажмите **Изменить**.
+3. На вкладке **Параметры IPv4** установите способ **Автоматически (DHCP)** и нажмите **Сохранить**.
+4. Выключите и снова включите тумблер подключения, чтобы получить аренду от `HQ-RTR`.
+
+*(Альтернативно через терминал: `nmcli connection modify "Wired connection 1" ipv4.method auto` и `nmcli connection up "Wired connection 1"`.)*
+
+*(Примечание: проверьте фактически выданный адрес на `HQ-CLI`; если он отличается от `10.10.200.2`, обновите строку `host-record=hq-cli.au-team.irpo,<IP>` в `/etc/dnsmasq.conf` на `HQ-SRV` и перезапустите `dnsmasq`.)*
+
+> **Проверка Этапа 4 (готовность всего крыла HQ):**
+> - `[HQ-SRV]`: `id sshuser` (`uid=2026`), `su - sshuser -c "sudo -n whoami"` (`root`), `systemctl status dnsmasq openssh-server` (`active`).
+> - `[HQ-CLI]`: `ip -c -br a` (адрес из пула `10.10.200.2`–`10.10.200.14/28`), `cat /etc/resolv.conf` (`nameserver 10.10.100.2`, `search au-team.irpo`).
+> - С `[HQ-CLI]`: `nslookup hq-srv.au-team.irpo`, `nslookup 10.10.100.1`, `nslookup altlinux.org`, `ping -c 3 77.88.8.7` — все проверки успешны.
+> - С `[HQ-CLI]`: `ssh sshuser@10.10.100.2` — отображается баннер `Authorized access only`, при 2 неверных паролях сеанс прерывается.
+
+---
+
+### Этап 5. Крыло BR — пограничный маршрутизатор `BR-RTR`
+
+Переходим к настройке филиала (**крыло BR**) сверху вниз, начиная с пограничного маршрутизатора `BR-RTR` (ОС EcoRouter): задаём имя, время, администратора `net_admin`, интерфейсы `isp` (`ge0`) и `fw` (`ge1`), маршрут по умолчанию и динамический NAT с пулами `ip nat pool`.
+
+*Документация:* `docs.ecorouter.ru` (разделы «Базовая конфигурация», «Интерфейсы», «Динамический NAT и `ip nat pool`»).
+
+#### Шаг 5.1. Идентификация, часовой пояс и учётная запись `net_admin` на `BR-RTR`
+
+Переходим в режим глобальной конфигурации и задаём имя хоста `br-rtr` и домен `au-team.irpo`.
 
 ```text
 [BR-RTR]
+enable
 configure terminal
+hostname br-rtr
+ip domain-name au-team.irpo
+```
+
+Устанавливаем часовой пояс UTC+3 (Москва).
+
+```text
+[BR-RTR]
+ntp timezone utc+3
+```
+
+Создаём пользователя `net_admin` с паролем `P@ssw0rd` и ролью `admin`.
+
+```text
+[BR-RTR]
+username net_admin
+ password P@ssw0rd
+ role admin
+ exit
+```
+
+#### Шаг 5.2. Настройка интерфейсов `isp` (`ge0`), `fw` (`ge1`) и маршрута по умолчанию
+
+Создаём L3-интерфейс `isp` (`172.16.2.2/28`, `ip nat outside`) и привязываем к физическому порту `ge0` (в сторону `ISP ens5`).
+
+```text
+[BR-RTR]
 interface isp
  ip address 172.16.2.2/28
  ip nat outside
@@ -618,7 +721,7 @@ port ge0
  exit
 ```
 
-Создаём L3-интерфейс `fw` (`10.20.10.1/30`) с флагом `ip nat inside` и привязываем к порту `ge1` (в сторону `BR-FW oif0`).
+Создаём L3-интерфейс `fw` (`10.20.10.1/30`, `ip nat inside`) и привязываем к физическому порту `ge1` (в сторону `BR-FW oif0`).
 
 ```text
 [BR-RTR]
@@ -641,50 +744,77 @@ port ge1
 ip route 0.0.0.0/0 172.16.2.1
 ```
 
-Создаём пулы NAT (`ip nat pool`) для транзитной сети `FW-NET` и внутренних подсетей `BR-SRV` и `BR-CLI`, после чего настраиваем динамический NAT (`overload`) на интерфейс `isp` и сохраняем конфигурацию.
+#### Шаг 5.3. Настройка пулов NAT и динамической трансляции (PAT) на `BR-RTR`
+
+Создаём пулы `ip nat pool` для транзитной сети `FW-NET` и локальных сегментов `BR-SRV` и `BR-CLI`.
 
 ```text
 [BR-RTR]
 ip nat pool NAT-FW 10.20.10.1-10.20.10.2
 ip nat pool NAT-BR-SRV 10.20.20.1-10.20.20.14
 ip nat pool NAT-BR-CLI 10.20.30.1-10.20.30.6
+```
+
+Настраиваем правила динамического NAT с перегрузкой (`overload`) через интерфейс `isp` и сохраняем конфигурацию.
+
+```text
+[BR-RTR]
 ip nat source dynamic inside-to-outside pool NAT-FW overload interface isp
 ip nat source dynamic inside-to-outside pool NAT-BR-SRV overload interface isp
 ip nat source dynamic inside-to-outside pool NAT-BR-CLI overload interface isp
 write memory
 ```
 
-#### Шаг 5.2. Первоначальная настройка и интерфейсы на `BR-FW` (Ideco NGFW)
-
-1. **Локальная консоль `BR-FW` (первичная инициализация):**
-   - В текстовом мастере консоли Ideco NGFW назначьте локальный интерфейс управления (например, `iif0`) со статическим адресом **`10.20.20.1/28`** (либо `iif1` с **`10.20.30.1/29`**), чтобы получить доступ к веб-консоли с машины `BR-SRV` или `BR-CLI`.
-2. **Подключение к веб-консоли Ideco NGFW:**
-   - На `BR-CLI` (или `BR-SRV`) после назначения IP из соответствующей подсети откройте браузер и перейдите по адресу **`https://10.20.30.1:8443`** (или `https://10.20.20.1:8443`), подтвердите самоподписанный сертификат и авторизуйтесь учётной записью администратора.
-3. **Настройка сетевых интерфейсов (раздел «Сеть» -> «Сетевые интерфейсы»):**
-   - **`oif0`** (тип: **Внешний**): IPv4 **`10.20.10.2/30`**, шлюз по умолчанию **`10.20.10.1`** (`BR-RTR`).
-   - **`iif0`** (тип: **Локальный**): IPv4 **`10.20.20.1/28`** (сегмент `BR-SRV`).
-   - **`iif1`** (тип: **Локальный**): IPv4 **`10.20.30.1/29`** (сегмент `BR-CLI`).
-4. **Отключение NAT (SNAT / Маскарадинг) на `BR-FW`:**
-   - В разделе **Межсетевой экран -> Правила трафика / SNAT** удалите или отключите автоматический маскарадинг для трафика из сетей `10.20.20.0/28` и `10.20.30.0/29` на интерфейс `oif0`. Это обязательно, чтобы подсети филиала маршрутизировались к `HQ` и `BR-RTR` без подмены адресов (выход в Интернет транслируется на `BR-RTR` по п. 8 PDF).
-5. **Правила фильтрации в межсетевом экране («Межсетевой экран» -> «Фильтрация трафика»):**
-   - Создайте разрешающее правило (**Разрешить**) для транзитного трафика между локальными сетями `10.20.20.0/28`, `10.20.30.0/29`, сетями HQ (`10.10.0.0/16`) и внешним направлением (`oif0`).
-   - Создайте разрешающее правило (**Разрешить**) для служебного протокола **OSPF (IP-протокол № `89`)** на интерфейсе `oif0` (источник/назначение: `10.20.10.2`, `10.20.10.1`, а также multicast `224.0.0.5` и `224.0.0.6`).
-
-> **Проверка Этапа 5:**
-> - На `[BR-RTR]`: `show ip interface brief` — `isp` (`172.16.2.2/28`) и `fw` (`10.20.10.1/30`) в `up`; `ping 10.20.10.2` и `ping 77.88.8.7` успешны.
-> - В веб-консоли `[BR-FW]`: все три интерфейса (`oif0`, `iif0`, `iif1`) активны, в инструменте диагностики (**Диагностика -> Ping**) выполняется `ping 10.20.10.1` и `ping 77.88.8.7`.
+> **Проверка Этапа 5 на `[BR-RTR]`:**
+> - `show running-config` — `hostname br-rtr`, `ip domain-name au-team.irpo`, `net_admin`, пулы `NAT-FW`, `NAT-BR-SRV`, `NAT-BR-CLI`.
+> - `show ntp timezone` — выводит `utc+3`.
+> - `show ip interface brief` — `isp` (`172.16.2.2/28`) и `fw` (`10.20.10.1/30`) в состоянии `up`.
+> - `ping 172.16.2.1` и `ping 77.88.8.7` — успешная связь с `ISP` и Интернетом.
 
 ---
 
-### Этап 6. GRE-туннель и динамическая маршрутизация OSPF с MD5-аутентификацией
+### Этап 6. Крыло BR — межсетевой экран `BR-FW` (Ideco NGFW)
 
-Создаём GRE-туннель `tunnel.0` (`10.10.10.0/30`) с корректным порядком IP (`<локальный_IP> <удалённый_IP>`) и настраиваем OSPF на `HQ-RTR`, `BR-RTR` и `BR-FW` с уникальными приватными `router-id` (`10.10.10.1`, `10.10.10.2`, `10.20.10.2`) и MD5-аутентификацией (`P@ssw0rd`).
+Спускаемся к межсетевому экрану `BR-FW` (**Ideco NGFW**). Первичная инициализация интерфейса выполняется в локальной консоли, затем настройка имени, времени, интерфейсов, отключение SNAT и правила фильтрации выполняются в веб-консоли (`https://<IP>:8443`).
 
-*Документация:* `docs.ecorouter.ru` (GRE и OSPF), `docs.ideco.ru` (раздел «Сервисы -> Маршрутизация -> OSPF»).
+*Документация:* `docs.ideco.ru` (разделы «Первоначальная настройка», «Сетевые интерфейсы», «Межсетевой экран / SNAT»).
 
-#### Шаг 6.1. Настройка GRE-туннеля и OSPF на `HQ-RTR`
+#### Шаг 6.1. Первичная инициализация и подключение к веб-консоли `BR-FW`
 
-Создаём интерфейс `tunnel.0` на `HQ-RTR`: задаём IP `10.10.10.1/30`, указываем в `ip tunnel` **сначала локальный IP** (`172.16.1.2`), затем **удалённый IP** (`172.16.2.2`), и включаем MD5-аутентификацию OSPF.
+1. В локальной текстовой консоли **Ideco NGFW** задайте для внутреннего интерфейса (например, `iif1`) статический IP **`10.20.30.1/29`** (или `iif0`: `10.20.20.1/28`), чтобы открыть веб-консоль управления с узла локальной сети.
+2. На клиентской машине `BR-CLI` временно (или сразу в рамках целевого плана) назначьте адрес `10.20.30.2/29` и откройте в браузере **`https://10.20.30.1:8443`**, подтвердите сертификат и войдите под учётной записью администратора.
+
+#### Шаг 6.2. Имя, часовой пояс и сетевые интерфейсы в веб-консоли Ideco NGFW
+
+1. В разделе **Настройки -> Имя сервера / Домен** укажите FQDN **`br-fw.au-team.irpo`**.
+2. В разделе **Настройки -> Дата и время** выберите часовой пояс **`Europe/Moscow` (UTC+3)**.
+3. В разделе **Сеть -> Сетевые интерфейсы** настройте три интерфейса:
+   - **`oif0`** (тип: **Внешний**): IPv4 **`10.20.10.2/30`**, шлюз по умолчанию **`10.20.10.1`** (`BR-RTR`).
+   - **`iif0`** (тип: **Локальный**): IPv4 **`10.20.20.1/28`** (сегмент `BR-SRV`).
+   - **`iif1`** (тип: **Локальный**): IPv4 **`10.20.30.1/29`** (сегмент `BR-CLI`).
+
+#### Шаг 6.3. Отключение SNAT и правила межсетевого экрана на `BR-FW`
+
+1. **Отключение маскарадинга (SNAT):** в разделе **Межсетевой экран -> Правила трафика / SNAT** отключите или удалите правила SNAT для подсетей `10.20.20.0/28` и `10.20.30.0/29` на интерфейс `oif0`, чтобы трафик в HQ и Интернет уходил с исходными адресами (NAT в Интернет выполняется на `BR-RTR`).
+2. **Правила фильтрации трафика («Межсетевой экран» -> «Фильтрация трафика»):**
+   - Создайте разрешающее правило (**Разрешить**) для транзитного трафика между `10.20.20.0/28`, `10.20.30.0/29`, сетями HQ (`10.10.0.0/16`) и внешним направлением (`oif0`).
+   - Создайте разрешающее правило (**Разрешить**) для протокола **OSPF (IP-протокол `89`)** на интерфейсе `oif0` между `10.20.10.2`, `10.20.10.1` и multicast-адресами `224.0.0.5`, `224.0.0.6`.
+
+> **Проверка Этапа 6 на `[BR-FW]` и `[BR-RTR]`:**
+> - В веб-консоли Ideco NGFW (`Диагностика -> Ping`): `ping 10.20.10.1` и `ping 77.88.8.7` успешны.
+> - На `[BR-RTR]`: `ping 10.20.10.2` успешен.
+
+---
+
+### Этап 7. Межофисный GRE-туннель и динамическая маршрутизация OSPF (`HQ-RTR`, `BR-RTR`, `BR-FW`)
+
+Когда оба крыла (`HQ` и `BR`) доведены до уровня маршрутизаторов и МСЭ, объединяем офисы через защищённый OSPF поверх GRE-туннеля `tunnel.0` (`10.10.10.0/30`), чтобы конечные устройства крыла BR на следующем этапе сразу имели доступ к DNS-серверу `HQ-SRV` (`10.10.100.2`) и сетям HQ.
+
+*Документация:* `docs.ecorouter.ru` (GRE и OSPF), `docs.ideco.ru` («Сервисы -> Маршрутизация -> OSPF»).
+
+#### Шаг 7.1. Настройка GRE-туннеля и OSPF с MD5 на `HQ-RTR`
+
+Создаём интерфейс `tunnel.0` на `HQ-RTR`: задаём IP `10.10.10.1/30`, в `ip tunnel` указываем **локальный IP** (`172.16.1.2`), затем **удалённый IP** (`172.16.2.2`) и включаем MD5-аутентификацию OSPF.
 
 ```text
 [HQ-RTR]
@@ -697,7 +827,7 @@ interface tunnel.0
  exit
 ```
 
-Настраиваем процесс OSPF на `HQ-RTR`: задаём `ospf router-id 10.10.10.1`, переводим все интерфейсы в пассивный режим, открываем обмен только на `tunnel.0` и анонсируем сети HQ и туннеля в `area 0` (WAN-сеть `172.16.1.0/28` НЕ анонсируется).
+Настраиваем OSPF на `HQ-RTR`: задаём `ospf router-id 10.10.10.1`, переводим все интерфейсы в пассивный режим, разрешаем обмен только через `tunnel.0` и анонсируем сети HQ и туннеля в `area 0` (WAN-сеть `172.16.1.0/28` НЕ анонсируется).
 
 ```text
 [HQ-RTR]
@@ -713,9 +843,9 @@ router ospf 1
 write memory
 ```
 
-#### Шаг 6.2. Настройка GRE-туннеля и OSPF на `BR-RTR`
+#### Шаг 7.2. Настройка GRE-туннеля и OSPF с MD5 на `BR-RTR`
 
-Создаём интерфейс `tunnel.0` на `BR-RTR`: задаём IP `10.10.10.2/30`, указываем **сначала локальный IP** (`172.16.2.2`), затем **удалённый IP** (`172.16.1.2`), и включаем MD5-аутентификацию OSPF.
+Создаём интерфейс `tunnel.0` на `BR-RTR`: задаём IP `10.10.10.2/30`, в `ip tunnel` указываем **локальный IP** (`172.16.2.2`), затем **удалённый IP** (`172.16.1.2`) и включаем MD5-аутентификацию OSPF.
 
 ```text
 [BR-RTR]
@@ -728,7 +858,7 @@ interface tunnel.0
  exit
 ```
 
-Включаем MD5-аутентификацию OSPF на интерфейсе `fw` (`ge1` в сторону `BR-FW`).
+Включаем MD5-аутентификацию OSPF на внутреннем интерфейсе `fw` (`ge1` в сторону `BR-FW`).
 
 ```text
 [BR-RTR]
@@ -738,7 +868,7 @@ interface fw
  exit
 ```
 
-Настраиваем процесс OSPF на `BR-RTR`: задаём `ospf router-id 10.10.10.2`, переводим интерфейсы в `passive-interface default`, разрешаем обмен только на `tunnel.0` и `fw`, анонсируем сети `10.10.10.0/30` и `10.20.10.0/30`.
+Настраиваем OSPF на `BR-RTR`: задаём `ospf router-id 10.10.10.2`, включаем `passive-interface default`, разрешаем обмен только на `tunnel.0` и `fw`, анонсируем `10.10.10.0/30` и `10.20.10.0/30` в `area 0`.
 
 ```text
 [BR-RTR]
@@ -753,59 +883,42 @@ router ospf 1
 write memory
 ```
 
-#### Шаг 6.3. Настройка OSPF с MD5-аутентификацией на `BR-FW` (через веб-консоль Ideco NGFW)
+#### Шаг 7.3. Настройка OSPF с MD5 на `BR-FW` через веб-консоль Ideco NGFW
 
-В веб-консоли **Ideco NGFW** (`https://10.20.30.1:8443` или `https://10.20.20.1:8443`):
-1. Перейдите в раздел **Сервисы -> Маршрутизация -> OSPF** (или **Сервисы -> OSPF**).
+В веб-консоли **Ideco NGFW** (`https://10.20.30.1:8443`):
+1. Перейдите в раздел **Сервисы -> Маршрутизация -> OSPF**.
 2. Включите OSPF и задайте **`Router ID`**: **`10.20.10.2`**.
 3. Добавьте интерфейс **`oif0`** (`10.20.10.2/30`):
    - **Зона (Area):** `0` (`0.0.0.0`).
-   - **Аутентификация:** выберите **MD5**, укажите **ID ключа:** `1` и **ключ (пароль):** `P@ssw0rd`.
-   - **Пассивный интерфейс:** отключён (обмен с `BR-RTR` разрешён).
-4. Добавьте анонсируемые локальные сети / интерфейсы **`iif0`** (`10.20.20.0/28`) и **`iif1`** (`10.20.30.0/29`) в **Зону `0` (`0.0.0.0`)** с включённым флагом **Пассивный интерфейс** (чтобы OSPF Hello не рассылались в сторону серверов и клиентов).
-5. Сохраните и примените настройки.
+   - **Аутентификация:** **MD5**, **ID ключа:** `1`, **пароль:** `P@ssw0rd`.
+   - **Пассивный интерфейс:** отключён.
+4. Добавьте локальные интерфейсы/сети **`iif0`** (`10.20.20.0/28`) и **`iif1`** (`10.20.30.0/29`) в **Зону `0` (`0.0.0.0`)** с включённым флагом **Пассивный интерфейс**.
+5. Сохраните и примените конфигурацию.
 
-> **Проверка Этапа 6:**
-> - `[HQ-RTR]`: `show interface tunnel.0` — состояние `up`, `Tunnel mode: GRE`, `10.10.10.1/30`; `ping 10.10.10.2` успешен.
-> - `[HQ-RTR]`: `show ip ospf neighbor` — сосед `10.10.10.2` (`BR-RTR`) на `tunnel.0` в состоянии **`FULL`**.
-> - `[HQ-RTR]`: `show ip route ospf` — видны маршруты `10.20.10.0/30`, `10.20.20.0/28`, `10.20.30.0/29` через `tunnel.0`.
-> - `[BR-RTR]`: `show ip ospf neighbor` — два соседа в состоянии **`FULL`**: `10.10.10.1` (`tunnel.0`) и `10.20.10.2` (`fw`).
-> - `[BR-FW]`: в веб-консоли (раздел статуса OSPF / таблицы маршрутизации) присутствуют маршруты `10.10.100.0/27`, `10.10.200.0/28`, `10.10.30.0/29` через `10.20.10.1`.
+> **Проверка Этапа 7:**
+> - `[HQ-RTR]`: `show interface tunnel.0` (`up`, `GRE`, `10.10.10.1/30`), `show ip ospf neighbor` (сосед `10.10.10.2` в состоянии **`FULL`**), `show ip route ospf` (маршруты `10.20.10.0/30`, `10.20.20.0/28`, `10.20.30.0/29` через `tunnel.0`).
+> - `[BR-RTR]`: `show ip ospf neighbor` — оба соседа (`10.10.10.1` на `tunnel.0` и `10.20.10.2` на `fw`) в состоянии **`FULL`**.
+> - `[BR-FW]`: в таблице маршрутов OSPF веб-консоли появились подсети `10.10.100.0/27`, `10.10.200.0/28`, `10.10.30.0/29`.
 
 ---
 
-### Этап 7. Настройка серверов и клиентских рабочих станций (`HQ-SRV`, `BR-SRV`, `HQ-CLI`, `BR-CLI`)
+### Этап 8. Крыло BR — конечные устройства (`BR-SRV` и `BR-CLI`)
 
-Настраиваем `etcnet` на серверах `HQ-SRV` и `BR-SRV`, а на рабочих станциях `HQ-CLI` и `BR-CLI` (Альт Рабочая станция 10.4) настраиваем сеть через графический интерфейс NetworkManager.
+Завершаем построение инфраструктуры настройкой конечных узлов филиала BR: сервера `BR-SRV` (`etcnet`, `sshuser` + `sudo`, hardening SSH) и рабочей станции `BR-CLI` (имя, время, статическая адресация через GUI NetworkManager).
 
-*Документация:* `docs.altlinux.org` (разделы «Настройка сети через `etcnet`», «Настройка сети в графическом интерфейсе NetworkManager»).
+*Документация:* `docs.altlinux.org` (`etcnet`, `control sudo`, `visudo`, `/etc/openssh/sshd_config`, NetworkManager GUI).
 
-#### Шаг 7.1. Сеть на `HQ-SRV` (Альт Сервер 10.4, `etcnet`)
+#### Шаг 8.1. Идентификация, часовой пояс и сеть на `BR-SRV`
 
-Настраиваем статический интерфейс `ens3` на `HQ-SRV` (`10.10.100.2/27`, шлюз `10.10.100.1`).
-
-```bash
-[HQ-SRV]
-cat << 'EOF' > /etc/net/ifaces/ens3/options
-TYPE=eth
-BOOTPROTO=static
-DISABLED=no
-EOF
-echo "10.10.100.2/27" > /etc/net/ifaces/ens3/ipv4address
-echo "default via 10.10.100.1" > /etc/net/ifaces/ens3/ipv4route
-```
-
-Временно указываем внешний DNS (`77.88.8.7`) для установки пакета `dnsmasq` и перезапускаем сеть.
+Задаём FQDN `br-srv.au-team.irpo` и часовой пояс `Europe/Moscow` на сервере `BR-SRV`.
 
 ```bash
-[HQ-SRV]
-echo "nameserver 77.88.8.7" > /etc/net/ifaces/ens3/resolv.conf
-systemctl restart network
+[BR-SRV]
+hostnamectl set-hostname br-srv.au-team.irpo
+timedatectl set-timezone Europe/Moscow
 ```
 
-#### Шаг 7.2. Сеть на `BR-SRV` (Альт Сервер 10.4, `etcnet`)
-
-Настраиваем статический интерфейс `ens3` на `BR-SRV` (`10.20.20.2/28`, шлюз `10.20.20.1`, DNS `10.10.100.2`, домен поиска `au-team.irpo`).
+Настраиваем статический интерфейс `ens3` (`10.20.20.2/28`, шлюз `10.20.20.1`, DNS `10.10.100.2` — `HQ-SRV`, домен поиска `au-team.irpo`) и перезапускаем сеть.
 
 ```bash
 [BR-SRV]
@@ -823,84 +936,25 @@ EOF
 systemctl restart network
 ```
 
-#### Шаг 7.3. Сеть на `HQ-CLI` через GUI (получение адреса по DHCP)
+#### Шаг 8.2. Учётная запись `sshuser` (UID `2026`) и настройка `/etc/sudoers` на `BR-SRV`
 
-На рабочем столе Альт Рабочая станция 10.4 (`HQ-CLI`) настраиваем получение адреса по DHCP через графический интерфейс NetworkManager:
-1. Нажмите правой кнопкой мыши по значку сети в области уведомлений (или откройте **Центр управления системой -> Настройки сети / Сетевые соединения**).
-2. Выберите активное проводное соединение (`Wired connection 1` / `ens3`) и нажмите **Изменить** (значок шестерёнки).
-3. Перейдите на вкладку **Параметры IPv4**.
-4. В поле **Способ** выберите **Автоматически (DHCP)** и нажмите **Сохранить**.
-5. Переподключите соединение (выключите и снова включите тумблер проводного подключения), чтобы получить адрес от `HQ-RTR`.
-
-*(Альтернативно через терминал при необходимости: `nmcli connection modify "Wired connection 1" ipv4.method auto` и `nmcli connection up "Wired connection 1"`.)*
-
-#### Шаг 7.4. Сеть на `BR-CLI` через GUI (статическая адресация)
-
-На рабочем столе Альт Рабочая станция 10.4 (`BR-CLI`) настраиваем статическую адресацию через графический интерфейс NetworkManager:
-1. Откройте настройки соединений аналогично Шагу 7.3 (**Изменить** для проводного соединения `ens3`).
-2. На вкладке **Параметры IPv4** в поле **Способ** выберите **Вручную**.
-3. В разделе **Адреса** нажмите **Добавить** и заполните:
-   - **Адрес:** `10.20.30.2`
-   - **Маска сети:** `255.255.255.248` (или префикс `29`)
-   - **Шлюз:** `10.20.30.1`
-4. В поле **Серверы DNS** укажите **`10.10.100.2`** (`HQ-SRV`).
-5. В поле **Домены поиска** укажите **`au-team.irpo`**.
-6. Нажмите **Сохранить** и переподключите сетевой интерфейс.
-
-*(Альтернативно через терминал: `nmcli connection modify "Wired connection 1" ipv4.method manual ipv4.addresses 10.20.30.2/29 ipv4.gateway 10.20.30.1 ipv4.dns 10.10.100.2 ipv4.dns-search au-team.irpo` и `nmcli connection up "Wired connection 1"`.)*
-
-> **Проверка Этапа 7:**
-> - `[HQ-CLI]`: `ip -c -br a` — интерфейс `ens3` получил адрес из пула `10.10.200.2`–`10.10.200.14/28`; `cat /etc/resolv.conf` содержит `nameserver 10.10.100.2` и `search au-team.irpo`.
-> - `[HQ-SRV]` и `[BR-SRV]`: `ping -c 3 10.20.20.2` (с `HQ-SRV`) и `ping -c 3 10.10.100.2` (с `BR-SRV`) — успешный обмен пакетами.
-> - `[BR-CLI]`: `ping -c 3 10.10.200.2` — успешный обмен пакетами с `HQ-CLI`.
-
----
-
-### Этап 8. Локальные учётные записи и безопасность удалённого доступа (SSH)
-
-На `HQ-SRV` и `BR-SRV` создаём `sshuser` (UID `2026`, пароль `P@ssw0rd`), выдаём беспарольный `sudo` непосредственно через `/etc/sudoers` (`visudo`) и `control sudo`, настраиваем баннер и ограничение попыток входа в `/etc/openssh/sshd_config`. На `HQ-RTR` и `BR-RTR` создаём `net_admin`.
-
-*Документация:* `docs.altlinux.org` (разделы «Настройка `sudo`, `/etc/sudoers` и `control sudo`», «Настройка OpenSSH»), `docs.ecorouter.ru` (раздел «Управление пользователями»).
-
-#### Шаг 8.1. Пользователь `sshuser` и настройка `/etc/sudoers` на `HQ-SRV` и `BR-SRV`
-
-Создаём пользователя `sshuser` с идентификатором `2026` и задаём пароль `P@ssw0rd` на `HQ-SRV`.
-
-```bash
-[HQ-SRV]
-useradd -u 2026 -m -s /bin/bash sshuser
-echo "sshuser:P@ssw0rd" | chpasswd
-```
-
-Добавляем `sshuser` в группу `wheel` и разрешаем группе `wheel` запуск `sudo` через системный механизм `control` в Альт Линукс.
-
-```bash
-[HQ-SRV]
-usermod -aG wheel sshuser
-control sudo wheelonly
-```
-
-Открываем `/etc/sudoers` через `visudo` на `HQ-SRV` (либо проверяем синтаксис через `visudo -c` после правки) и добавляем правило беспарольного `sudo` для `sshuser` непосредственно в `/etc/sudoers` (в Альт Сервер `/etc/sudoers.d` по умолчанию может быть не подключён).
-
-```bash
-[HQ-SRV]
-EDITOR="tee -a" visudo <<< "sshuser ALL=(ALL) NOPASSWD: ALL"
-visudo -c
-```
-
-*(Если используете интерактивный `visudo`, просто добавьте в конец `/etc/sudoers` строку `sshuser ALL=(ALL) NOPASSWD: ALL` и сохраните файл.)*
-
-Выполняем создание `sshuser` (UID `2026`), включение в `wheel` и настройку `control sudo` на `BR-SRV`.
+Создаём пользователя `sshuser` с UID `2026` и паролем `P@ssw0rd`.
 
 ```bash
 [BR-SRV]
 useradd -u 2026 -m -s /bin/bash sshuser
 echo "sshuser:P@ssw0rd" | chpasswd
+```
+
+Добавляем `sshuser` в группу `wheel` и разрешаем ей `sudo` через механизм `control`.
+
+```bash
+[BR-SRV]
 usermod -aG wheel sshuser
 control sudo wheelonly
 ```
 
-Добавляем право беспарольного `sudo` для `sshuser` в `/etc/sudoers` на `BR-SRV` и проверяем синтаксис.
+Добавляем правило беспарольного `sudo` для `sshuser` непосредственно в `/etc/sudoers` через `visudo` и проверяем синтаксис.
 
 ```bash
 [BR-SRV]
@@ -908,33 +962,7 @@ EDITOR="tee -a" visudo <<< "sshuser ALL=(ALL) NOPASSWD: ALL"
 visudo -c
 ```
 
-#### Шаг 8.2. Усиление безопасности SSH (Hardening) на `HQ-SRV` и `BR-SRV`
-
-Создаём файл баннера `Authorized access only` на `HQ-SRV`.
-
-```bash
-[HQ-SRV]
-echo "Authorized access only" > /etc/openssh/banner
-```
-
-В файле `/etc/openssh/sshd_config` на `HQ-SRV` задаём `MaxAuthTries 2` и `Banner /etc/openssh/banner`.
-
-```bash
-[HQ-SRV]
-sed -i 's/^#*MaxAuthTries.*/MaxAuthTries 2/' /etc/openssh/sshd_config
-sed -i 's|^#*Banner.*|Banner /etc/openssh/banner|' /etc/openssh/sshd_config
-grep -q '^MaxAuthTries 2' /etc/openssh/sshd_config || echo "MaxAuthTries 2" >> /etc/openssh/sshd_config
-grep -q '^Banner /etc/openssh/banner' /etc/openssh/sshd_config || echo "Banner /etc/openssh/banner" >> /etc/openssh/sshd_config
-```
-
-Проверяем конфигурацию OpenSSH и перезапускаем службу `openssh-server` на `HQ-SRV`.
-
-```bash
-[HQ-SRV]
-sshd -t
-systemctl enable --now openssh-server
-systemctl restart openssh-server
-```
+#### Шаг 8.3. Hardening SSH на `BR-SRV`
 
 Создаём файл баннера `Authorized access only` на `BR-SRV`.
 
@@ -943,7 +971,7 @@ systemctl restart openssh-server
 echo "Authorized access only" > /etc/openssh/banner
 ```
 
-В файле `/etc/openssh/sshd_config` на `BR-SRV` задаём `MaxAuthTries 2` и `Banner /etc/openssh/banner`.
+В файле `/etc/openssh/sshd_config` ограничиваем попытки входа (`MaxAuthTries 2`) и задаём путь к баннеру (`Banner /etc/openssh/banner`).
 
 ```bash
 [BR-SRV]
@@ -962,122 +990,34 @@ systemctl enable --now openssh-server
 systemctl restart openssh-server
 ```
 
-*(Примечание: если в конкретной сборке Альт Сервер юнит называется `sshd`, используйте `systemctl restart sshd`.)*
+#### Шаг 8.4. Настройка конечного клиента `BR-CLI`
 
-#### Шаг 8.3. Создание учётной записи `net_admin` на `HQ-RTR` и `BR-RTR`
-
-Создаём пользователя `net_admin` с паролем `P@ssw0rd` и ролью `admin` на `HQ-RTR`.
-
-```text
-[HQ-RTR]
-configure terminal
-username net_admin
- password P@ssw0rd
- role admin
- exit
-write memory
-```
-
-Создаём пользователя `net_admin` с паролем `P@ssw0rd` и ролью `admin` на `BR-RTR`.
-
-```text
-[BR-RTR]
-configure terminal
-username net_admin
- password P@ssw0rd
- role admin
- exit
-write memory
-```
-
-> **Проверка Этапа 8:**
-> - На `[HQ-SRV]` и `[BR-SRV]`: `id sshuser` — выводит `uid=2026(sshuser) ...`.
-> - Проверка беспарольного `sudo`: `su - sshuser -c "sudo -n whoami"` — выводит `root` без запроса пароля.
-> - Проверка SSH с `[HQ-CLI]`/`[BR-CLI]`: `ssh sshuser@10.10.100.2` и `ssh sshuser@10.20.20.2` — выводится баннер `Authorized access only`, после 2 неудачных попыток входа соединение разрывается.
-
----
-
-### Этап 9. Настройка DNS-сервера `dnsmasq` на `HQ-SRV`
-
-`HQ-SRV` выступает основным DNS-сервером для офисов HQ и BR: разрешает имена из Таблицы 3 (`A` и `PTR`) и пересылает внешние запросы на `77.88.8.7` / `77.88.8.3`.
-
-*Документация:* `docs.altlinux.org` (раздел «Настройка кэширующего и локального DNS на базе `dnsmasq`»).
-
-#### Шаг 9.1. Установка пакета `dnsmasq` на `HQ-SRV`
-
-Устанавливаем `dnsmasq` из репозитория на `HQ-SRV`.
+Задаём FQDN `br-cli.au-team.irpo` и часовой пояс `Europe/Moscow` на рабочей станции `BR-CLI`.
 
 ```bash
-[HQ-SRV]
-apt-get update
-apt-get install -y dnsmasq
+[BR-CLI]
+hostnamectl set-hostname br-cli.au-team.irpo
+timedatectl set-timezone Europe/Moscow
 ```
 
-#### Шаг 9.2. Конфигурация `dnsmasq` (`listen-address=*`, записи `A`/`PTR` и forwarding)
+Настраиваем статическую адресацию на `BR-CLI` через **графический интерфейс NetworkManager** (Альт Рабочая станция 10.4):
+1. Откройте настройки сети (**Изменить соединения** для `ens3` / `Wired connection 1`).
+2. На вкладке **Параметры IPv4** выберите способ **Вручную**.
+3. В разделе **Адреса** добавьте:
+   - **Адрес:** `10.20.30.2`
+   - **Маска сети:** `255.255.255.248` (или префикс `29`)
+   - **Шлюз:** `10.20.30.1`
+4. В поле **Серверы DNS** укажите **`10.10.100.2`** (`HQ-SRV`).
+5. В поле **Домены поиска** укажите **`au-team.irpo`**.
+6. Сохраните параметры и переподключите соединение.
 
-Сохраняем резервную копию исходного файла и записываем конфигурацию `/etc/dnsmasq.conf`: указываем `listen-address=*` (для приёма запросов со всех интерфейсов; *если версия `dnsmasq --test` выдаст ошибку на символ `*`, закомментируйте строку `listen-address=` — по умолчанию `dnsmasq` слушает все интерфейсы*), задаём `host-record=` для пар `A, PTR` и `address=` для записей `A`.
+*(Альтернативно через терминал: `nmcli connection modify "Wired connection 1" ipv4.method manual ipv4.addresses 10.20.30.2/29 ipv4.gateway 10.20.30.1 ipv4.dns 10.10.100.2 ipv4.dns-search au-team.irpo` и `nmcli connection up "Wired connection 1"`.)*
 
-```bash
-[HQ-SRV]
-cp /etc/dnsmasq.conf /etc/dnsmasq.conf.bak
-cat << 'EOF' > /etc/dnsmasq.conf
-# Приём DNS-запросов на всех интерфейсах
-listen-address=*
-
-# Не читаем /etc/resolv.conf, используем явные внешние DNS-серверы пересылки
-no-resolv
-domain-needed
-bogus-priv
-domain=au-team.irpo
-
-# Внешние DNS-серверы пересылки
-server=77.88.8.7
-server=77.88.8.3
-
-# Записи типа A + PTR (Таблица 3)
-host-record=hq-rtr.au-team.irpo,10.10.100.1
-host-record=hq-srv.au-team.irpo,10.10.100.2
-host-record=hq-cli.au-team.irpo,10.10.200.2
-
-# Записи типа A (Таблица 3)
-address=/br-fw.au-team.irpo/10.20.10.2
-address=/br-rtr.au-team.irpo/10.20.10.1
-address=/br-srv.au-team.irpo/10.20.20.2
-address=/br-cli.au-team.irpo/10.20.30.2
-address=/docker.au-team.irpo/172.16.1.1
-address=/web.au-team.irpo/172.16.2.1
-EOF
-```
-
-#### Шаг 9.3. Запуск `dnsmasq` и переключение локального резолвера `HQ-SRV` на себя
-
-Проверяем синтаксис конфигурации `dnsmasq` и запускаем службу.
-
-```bash
-[HQ-SRV]
-dnsmasq --test
-systemctl enable --now dnsmasq
-```
-
-Переводим локальный резолвер `HQ-SRV` в `/etc/net/ifaces/ens3/resolv.conf` на собственный адрес (`127.0.0.1`) и перезапускаем сеть.
-
-```bash
-[HQ-SRV]
-cat << 'EOF' > /etc/net/ifaces/ens3/resolv.conf
-search au-team.irpo
-nameserver 127.0.0.1
-EOF
-systemctl restart network
-```
-
-*(Важно: после получения адреса клиентом `HQ-CLI` по DHCP проверьте его фактический IP; если выдан не `10.10.200.2`, обновите строку `host-record=hq-cli.au-team.irpo,<IP>` в `/etc/dnsmasq.conf` и выполните `systemctl restart dnsmasq`.)*
-
-> **Проверка Этапа 9:**
-> - На `[HQ-SRV]`: `systemctl status dnsmasq` — статус `active (running)`.
-> - На `[HQ-CLI]` и `[BR-CLI]`:
->   - Прямые запросы (`A`): `nslookup hq-srv.au-team.irpo`, `nslookup br-srv.au-team.irpo`, `nslookup docker.au-team.irpo`, `nslookup web.au-team.irpo`.
->   - Обратные запросы (`PTR`): `nslookup 10.10.100.1`, `nslookup 10.10.100.2`, `nslookup 10.10.200.2`.
->   - Внешние запросы: `nslookup altlinux.org` — разрешается через `77.88.8.7`.
+> **Проверка Этапа 8 (готовность крыла BR и сквозная связность):**
+> - `[BR-SRV]`: `id sshuser` (`uid=2026`), `su - sshuser -c "sudo -n whoami"` (`root`), `systemctl status openssh-server` (`active`).
+> - `[BR-CLI]`: `nslookup hq-srv.au-team.irpo`, `nslookup br-srv.au-team.irpo`, `nslookup 10.10.100.1`, `nslookup altlinux.org` — корректное разрешение имён через `HQ-SRV`.
+> - `[BR-CLI]`: `ping -c 3 hq-cli.au-team.irpo` и `ping -c 3 77.88.8.7` — успешный сквозной обмен с крылом HQ через туннель и выход в Интернет через `BR-RTR -> ISP`.
+> - `[BR-CLI]`: `ssh sshuser@10.20.20.2` и `ssh sshuser@10.10.100.2` — отображается баннер `Authorized access only`, после 2 неудачных попыток входа соединение закрывается.
 
 ---
 
@@ -1088,38 +1028,38 @@ systemctl restart network
 | **ISP** | `hostnamectl` и `timedatectl` | `isp.au-team.irpo`, `Europe/Moscow` |
 | **ISP** | `ip -c -br a` и `ip r` | `ens3` (DHCP + default route), `ens4` (`172.16.1.1/28`), `ens5` (`172.16.2.1/28`) UP |
 | **ISP** | `iptables -t nat -L -v -n` | Правила `MASQUERADE` для `172.16.1.0/28` и `172.16.2.0/28` на `ens3` |
-| **HQ-SW** | `ovs-vsctl show` и `ip -c -br a` | Мост `br0`, `ens3` trunk `100,200,999`, `ens4` tag `100`, `ens5` tag `200`, `vlan999` `10.10.30.2/29` UP |
 | **HQ-RTR** | `show running-config` | `hostname hq-rtr`, `ip domain-name au-team.irpo`, `ntp timezone utc+3`, `net_admin`, пулы NAT `NAT-VL100/200/999` |
 | **HQ-RTR** | `show ip interface brief` | `isp`, `vl100`, `vl200`, `vl999`, `tunnel.0` в состоянии `up` |
 | **HQ-RTR** | `show interface tunnel.0` | `up`, `Tunnel mode: GRE`, источник `172.16.1.2`, назначение `172.16.2.2`, IP `10.10.10.1/30` |
 | **HQ-RTR** | `show ip ospf neighbor` | Сосед `BR-RTR` (`10.10.10.2`) в состоянии `FULL` только на `tunnel.0` |
-| **BR-RTR** | `show ip ospf neighbor` | Сосед `HQ-RTR` (`10.10.10.1`) на `tunnel.0` и сосед `BR-FW` (`10.20.10.2`) на `fw`, оба `FULL` |
-| **BR-FW** | Веб-консоль Ideco NGFW | `oif0`, `iif0`, `iif1` активны; NAT отключён; OSPF `Router ID 10.20.10.2` получает маршруты HQ |
+| **HQ-SW** | `ovs-vsctl show` и `ip -c -br a` | Мост `br0`, `ens3` trunk `100,200,999`, `ens4` tag `100`, `ens5` tag `200`, `vlan999` `10.10.30.2/29` UP |
 | **HQ-SRV** | `id sshuser`, `su - sshuser -c "sudo -n whoami"`, `systemctl status dnsmasq openssh-server` | UID `2026`, `root`, службы активны |
-| **BR-SRV** | `id sshuser`, `su - sshuser -c "sudo -n whoami"`, `systemctl status openssh-server` | UID `2026`, `root`, служба активна |
 | **HQ-CLI** | `ip -c -br a`, `ping -c 3 br-cli.au-team.irpo`, `ping -c 3 ya.ru` | IP по DHCP (`10.10.200.x/28`), сквозная связь с BR-CLI и Интернетом работает |
-| **BR-CLI** | `ping -c 3 hq-cli.au-team.irpo`, `ping -c 3 ya.ru` | Сквозная связь с HQ-CLI через туннель и доступ в Интернет через BR-RTR -> ISP работают |
+| **BR-RTR** | `show ip ospf neighbor` | Сосед `HQ-RTR` (`10.10.10.1`) на `tunnel.0` и сосед `BR-FW` (`10.20.10.2`) на `fw`, оба `FULL` |
+| **BR-FW** | Веб-консоль Ideco NGFW | `oif0`, `iif0`, `iif1` активны; SNAT отключён; OSPF `Router ID 10.20.10.2` получает маршруты HQ |
+| **BR-SRV** | `id sshuser`, `su - sshuser -c "sudo -n whoami"`, `systemctl status openssh-server` | UID `2026`, `root`, служба активна |
+| **BR-CLI** | `ping -c 3 hq-cli.au-team.irpo`, `ping -c 3 ya.ru` | Сквозная связь с HQ-CLI через туннель и доступ в Интернет через `BR-RTR -> ISP` работают |
 
 ---
 
 ## 4. Возможные ошибки и способы их устранения
 
-1. **GRE-туннель `tunnel.0` не поднимается**
+1. **На `HQ-SW` не устанавливается `openvswitch` на Шаге 3.1**
+   - *Причина:* ещё не настроен `ISP` или `HQ-RTR` (`vl999` и NAT), либо не удалён конфликтный маршрут/ошибочный VLAN-тег на `ens3.999`.
+   - *Устранение:* убедитесь, что Этап 1 (`ISP`) и Этап 2 (`HQ-RTR`) полностью завершены, и проверьте `ping 10.10.30.1` и `ping 77.88.8.7` с `HQ-SW` до запуска `apt-get`.
+
+2. **GRE-туннель `tunnel.0` не поднимается**
    - *Причина:* перепутаны местами локальный и удалённый IP в `ip tunnel <local> <remote> mode gre` либо отсутствует связность между `172.16.1.2` и `172.16.2.2`.
    - *Устранение:* убедитесь, что на `HQ-RTR` указано `ip tunnel 172.16.1.2 172.16.2.2 mode gre`, на `BR-RTR` — `ip tunnel 172.16.2.2 172.16.1.2 mode gre`, и проверьте `ping 172.16.2.2` с `HQ-RTR`.
 
-2. **OSPF застревает в состоянии `INIT` / `EXSTART` или нет соседства с `BR-FW`**
+3. **OSPF застревает в состоянии `INIT` / `EXSTART` или нет соседства с `BR-FW`**
    - *Причина 1:* несовпадение `router-id` (конфликт одинаковых ID), Key ID (`1`) или пароля MD5 (`P@ssw0rd`).
    - *Причина 2:* в **Ideco NGFW** не добавлено разрешающее правило для IP-протокола `89` (OSPF) и multicast `224.0.0.5`/`224.0.0.6` на интерфейсе `oif0`.
    - *Устранение:* проверьте уникальность `Router ID` (`10.10.10.1`, `10.10.10.2`, `10.20.10.2`), параметры MD5 и правила фильтрации на `BR-FW`.
 
-3. **Нет доступа в Интернет из внутренних сетей за `HQ-RTR` или `BR-RTR`**
-   - *Причина:* не созданы пулы `ip nat pool` или они не привязаны к `ip nat source dynamic inside-to-outside pool <NAME> overload interface isp`, либо на `BR-FW` (Ideco NGFW) не отключён маскарадинг.
+4. **Нет доступа в Интернет из внутренних сетей за `HQ-RTR` или `BR-RTR`**
+   - *Причина:* не созданы пулы `ip nat pool` или они не привязаны к `ip nat source dynamic inside-to-outside pool <NAME> overload interface isp`, либо на `BR-FW` (Ideco NGFW) не отключён SNAT.
    - *Устранение:* проверьте наличие пулов `NAT-VL100/200/999` на `HQ-RTR` и `NAT-FW/BR-SRV/BR-CLI` на `BR-RTR`, а в Ideco NGFW отключите SNAT для внутренних сетей филиала.
-
-4. **`HQ-SW` теряет порт управления или не пускает VLAN 100/200 после перезагрузки**
-   - *Причина:* порт управления настраивался вручную через `ip addr` вместо `etcnet` (`TYPE=ovsport`), либо не удалён временный интерфейс `ens3.999`.
-   - *Устранение:* проверьте каталоги `/etc/net/ifaces/br0` (`TYPE=ovsbr`) и `/etc/net/ifaces/vlan999` (`TYPE=ovsport`, `BRIDGE=br0`, `VID=999`), выполните `systemctl restart network` и `ovs-vsctl show`.
 
 5. **Пользователь `sshuser` не может выполнить `sudo` без пароля**
    - *Причина:* правило записано в `/etc/sudoers.d/` при отключённом `#includedir` в `/etc/sudoers`, либо не выставлена политика `control sudo wheelonly`.
