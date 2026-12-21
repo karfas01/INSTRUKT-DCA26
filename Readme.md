@@ -409,11 +409,10 @@ apt-get update
 apt-get install -y openvswitch
 ```
 
-Удаляем временный интерфейс `ens3.999` перед передачей `ens3` в мост Open vSwitch и включаем службу `openvswitch`.
+Включаем службу `openvswitch`.
 
 ```bash
 [HQ-SW]
-ip link del ens3.999
 systemctl enable --now openvswitch
 ```
 
@@ -426,42 +425,39 @@ systemctl enable --now openvswitch
 cat << 'EOF' > /etc/net/ifaces/ens3/options
 TYPE=eth
 BOOTPROTO=static
-DISABLED=no
-ONBOOT=yes
 EOF
 cat << 'EOF' > /etc/net/ifaces/ens4/options
 TYPE=eth
 BOOTPROTO=static
-DISABLED=no
-ONBOOT=yes
 EOF
 cat << 'EOF' > /etc/net/ifaces/ens5/options
 TYPE=eth
 BOOTPROTO=static
-DISABLED=no
-ONBOOT=yes
 EOF
 ```
 
-Создаём OVS-мост `br0` средствами `etcnet` (`/etc/net/ifaces/br0/options`).
+Необходимо отключить авто-удаление конфигурации OVS в altlinux
 
 ```bash
 [HQ-SW]
-mkdir -p /etc/net/ifaces/br0
-cat << 'EOF' > /etc/net/ifaces/br0/options
-TYPE=ovsbr
-BOOTPROTO=static
-DISABLED=no
-ONBOOT=yes
-EOF
+vim /etc/net/ifaces/default/options
+```
+Ищем строку OVS_REMOVE=yes и меняем на OVS_REMOVE=no
+
+
+Создаём OVS-мост `br0` средствами `ovs`
+
+```bash
+[HQ-SW]
+ovs-vsctl add-br br0
 ```
 
-Создаём порт управления `vlan999` в VLAN 999 через `etcnet` (`TYPE=ovsport`), привязываем к мосту `br0` и назначаем IP `10.10.30.2/29` со шлюзом `10.10.30.1`.
+Создаём порт управления `mgmt` в VLAN 999 через `etcnet` (`TYPE=ovsport`), привязываем к мосту `br0` и назначаем IP `10.10.30.2/29` со шлюзом `10.10.30.1`.
 
 ```bash
 [HQ-SW]
-mkdir -p /etc/net/ifaces/vlan999
-cat << 'EOF' > /etc/net/ifaces/vlan999/options
+mkdir -p /etc/net/ifaces/mgmt
+cat << 'EOF' > /etc/net/ifaces/mgmt/options
 TYPE=ovsport
 BRIDGE=br0
 VID=999
@@ -470,11 +466,11 @@ CONFIG_IPV4=yes
 DISABLED=no
 ONBOOT=yes
 EOF
-echo "10.10.30.2/29" > /etc/net/ifaces/vlan999/ipv4address
-echo "default via 10.10.30.1" > /etc/net/ifaces/vlan999/ipv4route
+echo "10.10.30.2/29" > /etc/net/ifaces/mgmt/ipv4address
+echo "default via 10.10.30.1" > /etc/net/ifaces/mgmt/ipv4route
 ```
 
-Перезапускаем сетевую службу `network` для создания моста `br0` и поднятия порта управления `vlan999`.
+Перезапускаем сетевую службу `network` для создания моста `br0` и поднятия порта управления `mgmt`.
 
 ```bash
 [HQ-SW]
@@ -562,10 +558,11 @@ visudo -c
 echo "Authorized access only" > /etc/openssh/banner
 ```
 
-В файле `/etc/openssh/sshd_config` ограничиваем попытки входа (`MaxAuthTries 2`) и указываем путь к баннеру (`Banner /etc/openssh/banner`).
+В файле `/etc/openssh/sshd_config` ограничиваем попытки входа (`MaxAuthTries 2`) и указываем путь к баннеру (`Banner /etc/openssh/banner`) и меняем порт на 2026.
 
 ```bash
 [HQ-SRV]
+sed -i 's|^#*Port.*|Port 2026|' /etc/openssh/sshd_config
 sed -i 's/^#*MaxAuthTries.*/MaxAuthTries 2/' /etc/openssh/sshd_config
 sed -i 's|^#*Banner.*|Banner /etc/openssh/banner|' /etc/openssh/sshd_config
 grep -q '^MaxAuthTries 2' /etc/openssh/sshd_config || echo "MaxAuthTries 2" >> /etc/openssh/sshd_config
@@ -577,8 +574,8 @@ grep -q '^Banner /etc/openssh/banner' /etc/openssh/sshd_config || echo "Banner /
 ```bash
 [HQ-SRV]
 sshd -t
-systemctl enable --now openssh-server
-systemctl restart openssh-server
+systemctl enable --now openssh-server # (или sshd)
+systemctl restart openssh-server # (или sshd)
 ```
 
 #### Шаг 4.4. Установка и настройка DNS-сервера `dnsmasq` на `HQ-SRV`
